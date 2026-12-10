@@ -1,0 +1,10 @@
+{
+  "policy": "least-outstanding",
+  "health_interval_s": 0.5,
+  "health_timeout_s": 0.4,
+  "upstream_timeout_s": 10,
+  "workers": [
+    {"worker_id": "worker-a", "base_url": "http://127.0.0.1:8101", "model": "mock", "max_in_flight": 2},
+    {"worker_id": "worker-b", "base_url": "http://127.0.0.1:8102", "model": "mock", "max_in_flight": 2}
+  ]
+}

@@ -1,0 +1,39 @@
+[project]
+name = "kv-cache-aware-llm-load-balancer"
+version = "0.1.0"
+description = "Trace-driven simulator for KV-cache-aware LLM inference routing"
+readme = "README.md"
+authors = [
+    { name = "AmritSatpathy", email = "satpathy.amrit@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "matplotlib>=3.11.2",
+    "numpy>=2.5.5",
+]
+
+[project.optional-dependencies]
+serving = [
+    "anyio>=4.0",
+    "fastapi>=0.115",
+    "httpx>=0.28",
+    "prometheus-client>=0.20",
+    "pydantic>=2.0",
+    "uvicorn>=0.32",
+]
+
+[project.scripts]
+kv-router = "kv_router.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.13,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "kv_router"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+]

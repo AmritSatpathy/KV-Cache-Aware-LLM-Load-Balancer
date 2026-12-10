@@ -1,0 +1,17 @@
+{
+  "policy": "least-outstanding",
+  "health_interval_s": 1,
+  "health_timeout_s": 2,
+  "upstream_timeout_s": 30,
+  "workers": [
+    {
+      "worker_id": "vllm-local",
+      "backend": "vllm",
+      "base_url": "http://127.0.0.1:8103",
+      "model": "local-chat",
+      "upstream_model": "qwen-instruct",
+      "api_key_env": "KV_ROUTER_VLLM_API_KEY",
+      "max_in_flight": 1
+    }
+  ]
+}

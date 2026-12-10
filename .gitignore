@@ -1,0 +1,9 @@
+data/
+.venv/
+/dist/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.pt
+*.pth
+.env

@@ -1,0 +1,56 @@
+{
+  "trace_seeds": [101, 202, 303],
+  "routing_seed": 17,
+  "warmup_us": 20000,
+  "workload": {
+    "duration_us": 160000,
+    "arrival_rate_rps": 750,
+    "system_prompt_tokens": 16,
+    "popular_prefix_tokens": 24,
+    "prefix_catalog_size": 32,
+    "zipf_alpha": 1.2,
+    "reuse_probability": 0.7,
+    "continuation_probability": 0.25,
+    "classes": [
+      {
+        "name": "interactive",
+        "weight": 0.6,
+        "prompt_tokens": [48, 96],
+        "output_tokens": [1, 10],
+        "output_token_hint": 6,
+        "slo": {"ttft_us": 1800, "tpot_us": 180, "end_to_end_us": 4200}
+      },
+      {
+        "name": "batch",
+        "weight": 0.4,
+        "prompt_tokens": [80, 160],
+        "output_tokens": [8, 24],
+        "output_token_hint": 16,
+        "slo": {"ttft_us": 4500, "tpot_us": 320, "end_to_end_us": 12000}
+      }
+    ]
+  },
+  "fleet": {
+    "worker_count": 2,
+    "max_sequences": 4,
+    "latency": {"prefill_us_per_token": 14, "decode_us_per_token": 24, "overhead_us": 15},
+    "cache": {"capacity_blocks": 64, "block_size_tokens": 8, "metadata_delay_us": 0}
+  },
+  "scenarios": [
+    {"name": "reference"},
+    {"name": "rate-low", "workload": {"arrival_rate_rps": 250}},
+    {"name": "rate-high", "workload": {"arrival_rate_rps": 1500}},
+    {"name": "more-workers", "fleet": {"worker_count": 4}},
+    {"name": "larger-cache", "fleet": {"cache": {"capacity_blocks": 192}}},
+    {"name": "delayed-metadata", "fleet": {"cache": {"metadata_delay_us": 300}}},
+    {"name": "poisson", "workload": {"arrival_pattern": "poisson"}},
+    {"name": "bursty-shift",
+      "workload": {
+        "arrival_pattern": "bursty",
+        "shift_at_us": 80000,
+        "burst_phase_us": 8000,
+        "burstiness": 0.85
+      }
+    }
+  ]
+}

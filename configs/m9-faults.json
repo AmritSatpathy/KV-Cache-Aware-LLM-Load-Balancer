@@ -1,0 +1,35 @@
+{
+  "fault_seed": 9009,
+  "earliest_us": 55000,
+  "latest_us": 78000,
+  "duration_us": 18000,
+  "detection_delay_us": 2500,
+  "benchmark": {
+    "trace_seeds": [9101, 9102, 9103, 9104, 9105, 9106, 9107, 9108, 9109, 9110],
+    "routing_seed": 17,
+    "warmup_us": 20000,
+    "fixed_cache_weight": 2,
+    "adaptive": {
+      "freshness_half_life_us": 300, "queue_weight": 0.25, "pressure_weight": 0.5, "slo_weight": 4
+    },
+    "workload": {
+      "duration_us": 160000,
+      "arrival_rate_rps": 850,
+      "arrival_pattern": "poisson",
+      "classes": [
+        {
+          "name": "interactive", "weight": 0.6, "prompt_tokens": [48, 96], "output_tokens": [1, 10],
+          "output_token_hint": 6, "slo": {"ttft_us": 1800, "tpot_us": 180, "end_to_end_us": 4200}
+        },
+        {
+          "name": "batch", "weight": 0.4, "prompt_tokens": [80, 160], "output_tokens": [8, 24],
+          "output_token_hint": 16, "slo": {"ttft_us": 4500, "tpot_us": 320, "end_to_end_us": 12000}
+        }
+      ]
+    },
+    "scenarios": [
+      {"name": "immediate-metadata"},
+      {"name": "delayed-metadata", "fleet": {"cache": {"metadata_delay_us": 35000}}}
+    ]
+  }
+}
