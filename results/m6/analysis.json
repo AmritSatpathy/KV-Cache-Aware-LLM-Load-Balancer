@@ -2,7 +2,7 @@
   "schema_version": 1,
   "measurement_kind": "simulation",
   "python_version": "3.12.3",
-  "source_id": "4aa6e75dd461a55baec9e39c7e59d017c186dbdcc38513799e9f1b17392bb8a0",
+  "source_id": "2d9b8b8d61ec5643384e25fa9dd5f0fbc9036841426f15f3b1ad496781c325c5",
   "protocol": {
     "study_name": "M6 paired simulator evaluation",
     "benchmark": {

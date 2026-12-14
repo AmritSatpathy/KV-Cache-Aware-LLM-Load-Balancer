@@ -1,9 +1,26 @@
-data/
+# Local Python, test, and build artifacts
 .venv/
-/dist/
 __pycache__/
+*.py[cod]
 .pytest_cache/
 .ruff_cache/
+.coverage
+htmlcov/
+/build/
+/dist/
+*.egg-info/
+
+# Local experiment runs and model weights
+/data/
 *.pt
 *.pth
+*.safetensors
+
+# Local environment and editor files
 .env
+.env.*
+!.env.example
+*.log
+.vscode/
+.idea/
+.DS_Store

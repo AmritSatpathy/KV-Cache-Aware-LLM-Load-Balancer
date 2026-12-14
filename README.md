@@ -1,99 +1,123 @@
-# KV Router
+# KV-Cache-Aware LLM Load Balancer
 
-Adaptive SLO-Aware KV-Cache Routing for Distributed LLM Inference.
+KV Router is a CPU-first testbed for routing LLM requests across workers with different cached prefixes, queues, and service rates. It combines a deterministic simulator, 11 routing policies, paired workload experiments, and an optional HTTP gateway. The held-out study measures where a deadline-aware heuristic helps and where simpler policies do better.
 
-KV Router studies when an inference router should trade prefix reuse for lower worker congestion under request latency budgets. The CPU-only simulator supports per-worker KV capacity, delayed cache metadata, seeded worker outages, baseline and adaptive routing, and reproducible paired benchmarks. The optional FastAPI gateway supports CPU mock workers and externally managed vLLM servers. The held-out study found lower SLO goodput for adaptive than for tuned fixed-weight in the tested simulation. See [the study report](docs/results/M6.md).
+**[Interactive Project Showcase](https://satpathy-amrit.vercel.app/projects/kv-router)**
 
-## Run the simulator
+The showcase lets you step through routing and cache events, compare policies on a shared browser-generated trace, explore the architecture, and inspect results exported from the Python experiments. Its browser simulator and website assets are maintained in the separate portfolio repository.
 
-Use Python 3.12 and uv. The distribution is `kv-cache-aware-llm-load-balancer`, the Python package is `kv_router`, and the command is `kv-router`. The simulator itself uses the Python standard library.
+## Why cache-aware routing matters
+
+Shared system prompts, repeated documents, and chat histories can make a worker's existing KV prefix valuable. Sending every request to the longest match can congest one worker and violate latency budgets. Sending every request to the shortest queue can recompute an expensive prefix. KV Router isolates this trade-off under finite KV capacity, stale observations, heterogeneous workers, and worker outages.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    C["kv-router CLI"] --> W["Seeded workload and outage generator"]
+    W --> S["Virtual-time simulator"]
+    S --> P["Routing policy"]
+    P --> S
+    S --> E["Worker queues and iteration scheduler"]
+    E --> K["Worker KV allocator"]
+    K -- "Delayed metadata, revision and epoch" --> S
+    S --> M["Benchmark, held-out study, fault analysis"]
+    M --> R["JSON results and figures"]
+    C --> G["Optional FastAPI gateway"]
+    G --> P
+    G -- "Pooled HTTP, JSON or SSE" --> H["CPU mock or external vLLM"]
+```
+
+- **Simulation.** A priority queue orders integer-microsecond events by time and insertion order. Workers schedule whole prefills at iteration boundaries, retain unfinished decodes, and emit one token per sequence when an iteration completes. A pluggable latency interface defaults to `overhead + uncached prompt tokens × prefill cost + decode-equivalent sequences × decode cost`. A complete prefix hit still costs one decode-equivalent step for the first output.
+- **Prefix state.** SHA-256 keys chain exact full token blocks within a model, tokenizer, adapter, and tenant namespace. The allocator pins shared hits, reserves private blocks for remaining prompt and output, and evicts only unpinned LRU entries. Worker state and the router's delayed cache index are separate. Each crash clears worker cache and work. Discovery excludes the worker and advances its visible cache epoch to discard stale updates. Recovery starts cold.
+- **Routing.** Policies receive immutable snapshots and an output-length hint. Baselines cover random, round robin, least outstanding, least estimated workload, max prefix, fixed-weight cache plus load, and load-threshold affinity. The adaptive heuristic adds three ablations that disable freshness decay, pressure cost, or SLO cost. Stable worker IDs break score ties.
+- **Serving.** FastAPI uses a process-local registry, health probes, and an HTTPX pool. Admission reserves worker capacity before forwarding, then releases it on success, failure, or disconnect. SSE passes through incrementally with backpressure. Opt-in non-streaming retries use a different eligible worker before returning a response. The gateway uses proxy token and load estimates and has no live KV telemetry.
+
+### Adaptive placement
+
+Estimates are in synthetic microseconds. For timestamped metadata of age `a`, the half-life `H` gives prefix confidence `2^(−a/H)`. The estimated uncached prompt subtracts confidence times matched tokens. A full match also receives a proportionate first-token decode charge. Queue delay estimates work ahead in full waves of sequence slots, taking the maximum of the wave estimate and any predicted residual time in the active iteration. Predicted TTFT, TPOT, and end-to-end latency include co-decoding cost.
+
+```text
+score = solo service work
+      + queue weight × estimated queue wait
+      + pressure weight × occupied fraction² × estimated prefill work
+      + SLO weight × predicted tardiness
+```
+
+Tardiness adds positive excess over supplied budgets and multiplies the TPOT excess by hinted later decode steps. The policy minimizes this score with weights fixed within each run. The age decay is a heuristic proxy for freshness. On an idle worker, old metadata can still describe a valid cache hit.
+
+## Workload and evaluation
+
+Inputs are synthetic token IDs with configurable uniform, Poisson, and bursty arrivals, Zipf-distributed popular prefixes, shared system prompts, open-loop conversation histories, and per-class prompt/output lengths and SLOs. No training data, model weights, or downloaded dataset are needed for the simulator.
+
+- **Smoke benchmark.** The [M5 config](configs/m5-smoke.json) varies offered rate, fleet size, cache size, metadata delay, and arrival pattern. Three seeds across eight scenarios and 11 policies produce 264 run records. Optional decision timing is a separate host-clock replay.
+- **Held-out study.** The [M6 config](configs/m6-study.json) tunes eight candidates each for adaptive and fixed-weight on development seeds 4101–4104. It freezes those settings for seeds 6101–6112 across 11 core scenarios and two latency sensitivity cases. Policies share inputs, warm-up, and routing seeds within each pair. The primary estimate averages the policy difference across core scenarios within each seed, then across seeds. A 10,000-replicate paired seed bootstrap gives the 95% interval. Secondary intervals are pointwise.
+- **Outage study.** The [M9 config](configs/m9-faults.json) replays 220 healthy-control and outage pairs across 11 policies, two metadata delays, and ten seeds. Fault selection is independent of the trace. Control and outage share the workload and underlying fleet at each delay.
+
+TTFT is arrival to first token. TPOT averages the gaps after the first token, and end-to-end latency ends at the final token. **SLO goodput** counts requests arriving in the observation window that complete within all specified budgets, including completions during drain, per observation second. Failures and rejections are SLO misses. Activity throughput and busy time use the fixed window. Latency percentiles use completed requests. Cache metrics distinguish observed matches from realized allocation and report both reuse and modeled prefill savings.
+
+## Results
+
+**CPU simulation.** Adaptive achieved **577.7 SLO-passing requests/s** versus **618.6** for tuned fixed weight in the core scenarios. The primary difference was **−40.9 requests/s**, with a paired 95% interval of **[−46.4, −36.0]**.
+
+| Comparator | Adaptive minus comparator (SLO requests/s) | 95% paired interval |
+| --- | ---: | ---: |
+| Random | +78.0 | [+54.6, +98.9] |
+| Round robin | −23.4 | [−30.1, −16.4] |
+| Least outstanding | −35.1 | [−44.0, −26.3] |
+| Least estimated workload | −24.0 | [−33.1, −16.0] |
+| Max prefix | +409.4 | [+379.8, +442.0] |
+| Tuned fixed weight | −40.9 | [−46.4, −36.0] |
+| Load-threshold affinity | −48.6 | [−58.1, −39.3] |
+| Adaptive without freshness | −31.9 | [−38.7, −25.6] |
+| Adaptive without pressure | −4.6 | [−9.7, +0.3] |
+| Adaptive without SLO cost | +16.5 | [+11.3, +21.3] |
+
+![Adaptive minus comparator in simulated SLO goodput, with paired bootstrap intervals](results/m6/goodput-paired.png)
+
+Removing freshness improved the tested adaptive policy. Removing the SLO term made it worse. The pressure ablation interval spans zero. Interactive attainment fell 6.8 percentage points against fixed weight, and batch attainment fell 1.6 points. Increasing prefill or decode costs by 50% kept the adaptive-minus-fixed point estimate negative. Both intervals for the change relative to the reference span zero. [Class attainment](results/m6/class-attainment.png) · [Scenario effects](results/m6/scenario-effects.png) · [Latency sensitivity](results/m6/latency-sensitivity.png) · [Full study analysis](results/m6/analysis.json)
+
+In M9, adaptive lost **67.1 SLO requests/s** relative to a healthy control with immediate metadata and **98.6** with 35 ms delay, each against its own control. Median observed adaptive recovery was **3.45 ms** in both settings. Recovery is time from restart until the recovered worker completes an SLO-passing request that arrived after or at restart, within the observation window. Unobserved recoveries are censored. The delayed runs discarded 4,325 old-epoch updates across policy replays. Max-prefix recorded higher goodput during delayed-metadata outages alongside 51 request failures across ten traces. The outage changed placement and removed queued work. The raw output includes all comparisons, class tails, and observation counts. [Outage evidence](results/m9-robustness.json)
+
+**Measured locally.** The [timed M5 report](results/m5-timed.json) records host-clock Python routing overhead, including candidate observation and selection. CPU mock-worker and authenticated vLLM-style fixtures tested the gateway's HTTP behavior. Real vLLM model timings and latency calibration remain unverified. The study used x86-64 Linux, CPython 3.12.3, and the numerical stack pinned in [uv.lock](uv.lock).
+
+## Install and run
+
+Python 3.12 and [uv](https://docs.astral.sh/uv/) are sufficient for the CPU path. NumPy handles resampling and Matplotlib renders figures. The optional serving extra adds FastAPI, Pydantic, HTTPX, AnyIO, Uvicorn, and Prometheus instrumentation.
 
 ```bash
-uv sync --locked
+uv sync --locked --python 3.12
 uv run --locked kv-router simulate --seed 42
-uv run --locked pytest -q
+uv run --locked kv-router simulate --seed 42 --policy adaptive \
+  --cache-blocks 8 --block-size-tokens 2 --metadata-delay-us 6 --slo-ttft-us 18
 ```
 
-The demo prints JSON with per-request timestamps and per-worker busy time in virtual microseconds. Running with the same seed and Python environment reproduces the trace and timings. The request placements and latency coefficients in the demo are synthetic.
+For custom workloads, import `Request`, `WorkerConfig`, `LinearLatency`, and `simulate_routed` from `kv_router.simulator`. Use `kv_router.routing.make_policy` for a fresh policy instance per replay. The `simulate` API accepts explicit `AssignedRequest` inputs.
 
-Enable KV caching by supplying a capacity in blocks per worker.
+### Reproduce experiments
+
+These commands write new results under the ignored `data/` directory. Use a fresh writable `MPLCONFIGDIR` for headless runs.
 
 ```bash
-uv run --locked kv-router simulate --seed 42 --cache-blocks 8 --block-size-tokens 2 --metadata-delay-us 6
-```
-
-The cache report includes each admitted request's observed prefix match at arrival and realized prompt reuse at admission. It also reports rejected oversized requests, worker occupancy and eviction counts, and the time of the final metadata delivery.
-
-Use `--policy` to route the same seeded trace online. The baselines are `random`, `round-robin`, `least-outstanding`, `least-workload`, `max-prefix`, `fixed-weight`, and `load-threshold-affinity`.
-
-```bash
-uv run --locked kv-router simulate --seed 42 --policy fixed-weight --cache-weight 1 --cache-blocks 8 --metadata-delay-us 6
-uv run --locked kv-router simulate --seed 42 --policy random --routing-seed 17
-```
-
-Routed reports add a `routing` entry for every assignment, including assignments rejected by a worker. The trace seed controls request generation. The routing seed controls random worker choices.
-
-Use `adaptive` with optional TTFT, time-per-output-token, and end-to-end budgets. The CLI applies each supplied budget to every demo request. Use `adaptive-no-freshness`, `adaptive-no-pressure`, or `adaptive-no-slo` for the individual ablations and `fixed-weight` for the baseline comparison.
-
-```bash
-uv run --locked kv-router simulate --seed 42 --policy adaptive --cache-blocks 8 \
-  --metadata-delay-us 6 --slo-ttft-us 18 --slo-tpot-us 6 --slo-e2e-us 40
-```
-
-## Replay your own trace
-
-```python
-from kv_router.simulator import AssignedRequest, LinearLatency, Request, WorkerConfig, simulate
-
-worker = WorkerConfig("worker-1", max_sequences=2, latency=LinearLatency(2, 3))
-request = Request("example", arrival_us=0, prompt_tokens=(10, 20), output_token_count=2)
-result = simulate([worker], [AssignedRequest(request, worker.worker_id)])
-print(result.requests[0].ttft_us)  # 4
-```
-
-The engine accepts an arbitrary number of explicitly assigned requests, including simultaneous arrivals and heterogeneous workers. At each worker iteration boundary, active decodes keep their slots and waiting prefills fill the available slots in arrival order. Long whole prefills can delay tokens for active decodes in this model. See [the timing example](docs/learning/inference-timing.md) for the arithmetic.
-
-For a cache-enabled worker, pass `cache=CacheConfig(capacity_blocks=8, block_size_tokens=2, metadata_delay_us=6)` to `WorkerConfig` after importing `CacheConfig` from `kv_router.cache`. Read cache diagnostics from `result.cache`. Use a request's optional `cache_namespace` to scope reuse by model, tokenizer, adapter, and tenant. See [the allocation and telemetry design](DESIGN.md#kv-cache-admission-and-metadata).
-
-For online placement, pass unassigned `Request` objects to `simulate_routed(workers, requests, make_policy("least-workload"))`. Import `simulate_routed` from `kv_router.simulator` and `make_policy` from `kv_router.routing`. Create a fresh policy for each replay, and set a request's `output_token_hint` to override the default eight-token estimate. See [the baseline scoring rules](DESIGN.md#routing-observations-and-baselines).
-
-For mixed latency classes, pass a request-specific `slo=LatencySLO(ttft_us=18, tpot_us=6, end_to_end_us=40)` with any subset of those budgets. Import `LatencySLO` from `kv_router.routing`, which also exposes `AdaptiveSLOAware` for custom weights and inspection of per-worker estimates. See [the adaptive scoring rules](DESIGN.md#adaptive-slo-aware-routing).
-
-## Run the paired benchmark
-
-```bash
+export MPLCONFIGDIR="$(mktemp -d)"
 uv run --locked kv-router benchmark --config configs/m5-smoke.json \
   --output data/reproduction/m5-virtual.json
-```
-
-The [checked-in configuration](configs/m5-smoke.json) runs all 11 policies on the same trace per scenario and seed. It varies the nominal arrival rate, worker count, cache capacity, metadata delay, and arrival pattern. Edit the base workload or fleet and override fields in named scenarios. Workload options also include request classes, Zipf popularity, shared system tokens, conversation continuation, and a timed popularity shift.
-
-The JSON report includes fully resolved settings, trace and source fingerprints, fixed-window throughput and utilization, and drained-cohort latency and SLO metrics. Use `--measure-routing-overhead` to measure wall-clock decision time in a separate replay. Repeated untimed runs on the same source and Python version produce identical output. See [the metric definitions](DESIGN.md#measurement-contracts).
-
-## Reproduce the held-out study
-
-```bash
+uv run --locked kv-router benchmark --config configs/m5-smoke.json \
+  --measure-routing-overhead --output data/reproduction/m5-timed.json
 uv run --locked kv-router study --config configs/m6-study.json \
   --output data/reproduction/m6 --raw-output data/reproduction/m6-raw
-```
-
-The command tunes on development seeds, evaluates frozen policies on 12 held-out seeds, and writes 95% paired bootstrap intervals, class and sensitivity summaries, and figures. See [the study configuration](configs/m6-study.json) and [the reported outcomes](docs/results/M6.md).
-
-## Replay worker outages
-
-```bash
 uv run --locked kv-router robustness --config configs/m9-faults.json \
   --output data/reproduction/m9-robustness.json
+sha256sum -c results/SHA256SUMS
 ```
 
-Each policy sees the same seeded trace and outage as its peers. The command runs a no-outage control at each metadata delay and reports paired SLO goodput loss, time to an SLO-passing completion after restart, and class-specific p95 latency changes. For a custom trace, pass `outages=[WorkerOutage("worker-1", crash_us=50, recovery_us=100, detection_delay_us=5)]` to `simulate` or `simulate_routed` and inspect `result.faults`. Import `WorkerOutage` from `kv_router.simulator`. See [the fault study](docs/results/M9.md) and [the simulator fault model](DESIGN.md#worker-failure-and-recovery).
+[Released evidence](results/) includes the [virtual benchmark](results/m5-virtual.json), historical host timings, [held-out evaluation rows](results/m6/evaluation.json), study analysis, figures, and full outage pairs. Historical receipts retain their original `source_id`; compare paired run and metric fields when source fingerprints differ. Host timings depend on the machine, and PNG bytes can depend on the renderer and fonts.
 
-## Serve two CPU mock workers
-
-Install the optional serving extra, then start the workers and gateway in separate terminals.
+### Serve mock workers and test
 
 ```bash
 uv sync --locked --extra serving
+# Run these three servers in separate terminals.
 uv run --locked --extra serving kv-router mock-worker --worker-id worker-a --port 8101
 uv run --locked --extra serving kv-router mock-worker --worker-id worker-b --port 8102
 uv run --locked --extra serving kv-router serve --config configs/m7-mock.json
@@ -107,38 +131,42 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
 curl http://127.0.0.1:8000/metrics
 ```
 
-The chat endpoint accepts text messages, an optional output token limit, and JSON or SSE delivery. The example config uses least-outstanding routing. Set `policy` in [m7-mock.json](configs/m7-mock.json) to use another existing policy. To enable runtime registration, set `KV_ROUTER_ADMIN_TOKEN` in the gateway environment and send it in the `X-KV-Router-Admin-Token` header on `POST /workers` with a worker record in the same format as the config. New workers become eligible after a successful health probe.
+The gateway implements text chat, worker registration and health, concurrency limits, optional `X-KV-Router-{TTFT,TPOT,E2E}-Us` routing hints, and Prometheus metrics. Runtime registration requires a configured `KV_ROUTER_ADMIN_TOKEN` and the matching `X-KV-Router-Admin-Token` header. Non-streaming retry budgets default to zero. An interrupted stream may end without `[DONE]`.
 
-Clients can send latency budgets in the `X-KV-Router-TTFT-Us`, `X-KV-Router-TPOT-Us`, and `X-KV-Router-E2E-Us` headers. The response identifies the selected worker in `X-KV-Router-Worker`.
-
-Set the gateway's top-level `nonstream_retries` to a positive integer to retry eligible JSON requests before sending a response. Each retry uses a different healthy worker with an available slot. The default is zero. SSE requests use a single attempt. A broken stream can end with partial text and no `[DONE]` marker. The `kv_router_retries_total` counter counts additional attempts.
-
-Run the full suite with `uv run --locked --extra serving pytest -q`. See [the serving contract](DESIGN.md#mock-worker-serving).
-
-## Connect an external vLLM server
-
-Run a chat-capable model in your vLLM environment. The [example configuration](configs/m8-vllm.json) expects vLLM on port 8103 with a served model name of `qwen-instruct`. Set `KV_ROUTER_VLLM_API_KEY` in the gateway environment to the server's API key. The worker record names this environment variable. If the upstream is unauthenticated, omit `api_key_env`.
+To try real inference, run a compatible chat model in a separate vLLM environment. The [example config](configs/m8-vllm.json) expects an upstream at port 8103, served model name `qwen-instruct`, and a locally configured `KV_ROUTER_VLLM_API_KEY`. Set the upstream to use the same key and adjust the model mapping for your selected model. For an unauthenticated local worker, omit `api_key_env`. The gateway checks health and advertised model readiness. [vLLM quickstart](https://docs.vllm.ai/en/stable/getting_started/quickstart/)
 
 ```bash
-# In the separate vLLM environment with the model and key configured.
-VLLM_API_KEY="$KV_ROUTER_VLLM_API_KEY" vllm serve "$VLLM_MODEL" \
-  --host 127.0.0.1 --port 8103 --served-model-name qwen-instruct
-```
-
-```bash
-# In the router project directory, with the same key available in the gateway environment.
 uv run --locked --extra serving kv-router serve --config configs/m8-vllm.json
-# In another terminal, after the worker becomes healthy.
+# In another terminal, once the worker is healthy.
 uv run --locked --extra serving kv-router vllm-smoke --model local-chat
 ```
 
-Use the HTTP(S) origin as `base_url`. The gateway checks `/health` and the advertised model list before routing. The `model` field is the name callers send to the gateway, and `upstream_model` can map it to the vLLM name. The smoke command sends one JSON request and one streamed request and prints client-observed timings. See [the vLLM quickstart](https://docs.vllm.ai/en/stable/getting_started/quickstart/) and [the M8 verification status](EXPERIMENTS.md#m8-vllm-verification).
+### Automated checks
 
-## Project documentation
+```bash
+uv run --locked pytest -q tests/unit
+uv run --locked --extra serving pytest -q
+```
 
-- [Technical report and clean-checkout reproduction](docs/results/M10.md)
-- [Research review](RESEARCH.md)
-- [Design and metrics](DESIGN.md)
-- [Milestones and acceptance criteria](PLANS.md)
-- [Implemented work and verification](PROGRESS.md)
-- [Experiment protocol](EXPERIMENTS.md)
+The base test run skips serving-dependent modules if the extra is absent. Serving integration tests use local fixtures and need no GPU or remote API.
+
+## Repository structure
+
+```text
+src/kv_router/   Simulator, cache, routing, workloads, experiments, and serving
+tests/           Unit and integration tests
+configs/         Frozen studies and local serving configurations
+results/         Frozen benchmark receipts, checksums, and study figures
+pyproject.toml   Package, console entry point, and dependency groups
+uv.lock          Resolved Python dependencies
+```
+
+## Limitations
+
+Virtual time uses additive service costs, whole prefills, and conservative KV reservations. The model omits real attention kernels, bandwidth and network costs, chunked prefill, and KV migration. Short synthetic traces and pointwise intervals constrain generalization. Browser comparisons use a separate JavaScript simulator and can differ from the Python workload generator. The HTTP gateway's health, admission, and work estimates are process-local. A production deployment would need trusted discovery and egress, ingress authentication, and worker-authoritative admission across routers. Live KV telemetry, real GPU calibration, and end-to-end production benchmarks have no verified results here.
+
+## References
+
+- [PagedAttention](https://arxiv.org/abs/2309.06180) and [vLLM automatic prefix caching](https://docs.vllm.ai/en/stable/design/prefix_caching/) describe physical KV allocation and prefix reuse. KV Router independently models logical blocks and delayed metadata.
+- [SGLang and RadixAttention](https://arxiv.org/abs/2312.07104), [NVIDIA Dynamo's router](https://docs.nvidia.com/dynamo/knowledge-base/modular-components/router/router-design), and [Preble](https://arxiv.org/abs/2407.00023) provide context for prefix-aware serving and routing.
+- [Orca](https://www.usenix.org/conference/osdi22/presentation/yu) and [Sarathi-Serve](https://www.usenix.org/conference/osdi24/presentation/agrawal) motivate iteration-level scheduling and the whole-prefill trade-off. [DistServe](https://www.usenix.org/conference/osdi24/presentation/zhong-yinmin) and [Llumnix](https://www.usenix.org/conference/osdi24/presentation/sun-biao) explore phase disaggregation and migration.
